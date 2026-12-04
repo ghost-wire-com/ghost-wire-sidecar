@@ -8,6 +8,8 @@ export function validateSidecarOrigin(value, allowed=(process.env.GHOSTWIRE_APP_
   if(parsed.protocol!=='https:'||parsed.pathname!=='/'||parsed.username||parsed.password||parsed.search||parsed.hash||!allowed.includes(parsed.origin))throw Error('Sidecar requires the Ghost Wire service');
   return parsed.origin;
 }
+// The Sidecar's version rides along so the console can say when it is out of date.
+export const authMessage=config=>({type:'auth',token:config.credential,...(config.version?{version:config.version}:{})});
 export async function connectSidecar(config, {origin=DEFAULT_ORIGIN, signal, onStatus=console.log}={}) {
   origin=validateSidecarOrigin(origin);
   const adapter=createPremiumAgent({...config,hostedWorkspace:true,workspaceMode:'api'});
@@ -24,7 +26,7 @@ export async function connectSidecar(config, {origin=DEFAULT_ORIGIN, signal, onS
         const timer=setInterval(()=>{if(authenticated)send({type:'heartbeat'});},15000);
         const authTimer=setTimeout(()=>{if(!authenticated)ws.close();},12000);
         const stop=()=>ws.close();signal?.addEventListener('abort',stop,{once:true});
-        ws.addEventListener('open',()=>send({type:'auth',token:config.credential}));
+        ws.addEventListener('open',()=>send(authMessage(config)));
         ws.addEventListener('message',async event=>{
           let message;try{message=JSON.parse(event.data);}catch{ws.close();return;}
           if(message.type==='authenticated'){authenticated=true;clearTimeout(authTimer);onStatus('Connected. Work runs on this PC; AI uses Ghost Wire credits.');return;}

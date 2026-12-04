@@ -60,7 +60,10 @@ test('images come from release variables so CI can pin digests', () => {
   assert.doesNotMatch(raw, /image: (?!\$\{)/, 'every image must use a variable');
   // Any other variable makes Docker ask "proceed with these variables?" on oci:// runs.
   const variables = new Set([...raw.matchAll(/\$\{([A-Z_]+)/g)].map(m => m[1]));
-  assert.deepEqual([...variables].sort(), ['SIDECAR_AGENT_IMAGE', 'SIDECAR_POSTGRES_IMAGE', 'SIDECAR_WORKER_IMAGE']);
+  assert.deepEqual([...variables].sort(), ['SIDECAR_AGENT_IMAGE', 'SIDECAR_POSTGRES_IMAGE', 'SIDECAR_VERSION', 'SIDECAR_WORKER_IMAGE']);
+  // CI pins the release version into the connector so it can report it.
+  assert.equal(services.connector.environment.GHOSTWIRE_SIDECAR_VERSION, 'dev');
+  assert.equal(services.worker.environment?.GHOSTWIRE_SIDECAR_VERSION, undefined);
 });
 
 test('custom endpoints: broker and connector reach the host; worker does not', () => {

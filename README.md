@@ -42,6 +42,8 @@ docker compose -p ghostwire-sidecar down -v     # stop and delete all local data
 - **"all predefined address pools have been fully subnetted"**: Docker has run out of network ranges, usually from old projects. Remove unused networks with `docker network prune`, then run the line again.
 - **"Cannot connect to the Docker daemon"**: start Docker Desktop and wait until it says it is running.
 - **Pairing code expired**: codes last 5 minutes. Copy the line again from Ghost Wire; your data is kept.
+- **"Pair again using the same Ghost Wire account"**: this computer is connected to another Ghost Wire account. Sign in with that account, or start over with `docker compose -p ghostwire-sidecar down -v` (deletes this computer's Ghost Wire data; `~/GhostWire` is kept) and run the install line again.
+- **Is my Sidecar up to date?** Ghost Wire shows "Update available" in the workspace header and under Your computer when it is behind. Since 1.1.1 the Sidecar reports its version; older ones always show the notice.
 - **A different folder (advanced)**: download `compose.yml` from the release, replace every `~/GhostWire` (the worker's folder, the two safety checks and the header comment) with your folder, and use `docker compose -f compose.yml …` instead of the `oci://` address. Your home folder, a drive root or a parent of your home folder is refused.
 
 ## Verify the images

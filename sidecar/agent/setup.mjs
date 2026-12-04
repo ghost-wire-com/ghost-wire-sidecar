@@ -51,7 +51,7 @@ export async function runSetup({code, name, stateDir, origin, fetch, folder, hom
   }
   const user = Number(String(code).split(':', 1)[0]);
   if (!Number.isSafeInteger(user) || user < 1) throw Error(EXPIRED);
-  if (previous && previous.user_id !== user) throw Error('Pair again using the same Ghost Wire account. Existing data on this computer belongs to that account.');
+  if (previous && previous.user_id !== user) throw Error('Pair again using the same Ghost Wire account. Existing data on this computer belongs to that account. To start over with this account instead (deletes this computer’s Ghost Wire data; your GhostWire folder is kept), run: docker compose -p ghostwire-sidecar down -v, then run the install line again.');
   const response = await fetch(new URL('/api/sidecar/claim', origin).href, {
     method: 'POST', headers: {'content-type': 'application/json'},
     body: JSON.stringify({code, user_id: user, name: name || 'My computer'}),

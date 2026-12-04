@@ -77,6 +77,8 @@ test('setup refuses a code for another account on a paired PC', async () => {
   const stateDir = temp(); await runSetup({...setupArgs(stateDir), code: '165:a', fetch: claimFetch().fetch});
   const {fetch, calls} = claimFetch(200, 7);
   await assert.rejects(runSetup({...setupArgs(stateDir), code: '7:x', fetch}), /same Ghost Wire account/);
+  // The message tells the user how to start over (by project name, any version).
+  await assert.rejects(runSetup({...setupArgs(stateDir), code: '7:x', fetch}), /docker compose -p ghostwire-sidecar down -v/);
   assert.equal(calls.length, 0);
 });
 
@@ -142,10 +144,24 @@ test('connectorConfig builds the adapter from state', async () => {
   assert.equal(config.modelRouteCustom, true);
   assert.equal(config.customAllowPrivate, true);
   assert.equal(config.customNative, undefined, 'the compose connector runs in a container, not natively');
+  assert.equal(config.version, undefined, 'no version without GHOSTWIRE_SIDECAR_VERSION');
   assert.equal(config.modelRouteDir, '/route');
   assert.equal(config.miningOrigin, 'http://127.0.0.1:1/'); // own-PC has no mining node
   assert.equal(config.miningSecret, undefined);
   assert.deepEqual(config.modelChat, {url: 'http://model-broker:8791', token: readFileSync(join(stateDir, 'scoped-token'), 'utf8')});
   assert.equal(config.modelRouteKeyFile, join(stateDir, 'model-route.key'));
   assert.ok(existsSync(config.modelRouteKeyFile));
+});
+
+test('connectorConfig reports only a well-formed Sidecar version', async () => {
+  const stateDir = temp(); await runSetup({...setupArgs(stateDir), code: '165:a', fetch: claimFetch().fetch});
+  const before = process.env.GHOSTWIRE_SIDECAR_VERSION;
+  try {
+    for (const [value, expected] of [['1.1.1', '1.1.1'], ['1.2.0-rc.1', '1.2.0-rc.1'], ['dev', undefined], ['1.1; rm -rf /', undefined]]) {
+      process.env.GHOSTWIRE_SIDECAR_VERSION = value;
+      assert.equal(connectorConfig(stateDir).version, expected, value);
+    }
+  } finally {
+    if (before === undefined) delete process.env.GHOSTWIRE_SIDECAR_VERSION; else process.env.GHOSTWIRE_SIDECAR_VERSION = before;
+  }
 });

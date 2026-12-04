@@ -76,7 +76,7 @@ jobs:
           POSTGRES="postgres@$(docker buildx imagetools inspect postgres:16-alpine --format '{{json .Manifest.Digest}}' | tr -d '"')"
           sed -e "s#[$]{SIDECAR_AGENT_IMAGE:-[^}]*}#${AGENT}@${{ steps.agent.outputs.digest }}#g" \
               -e "s#[$]{SIDECAR_WORKER_IMAGE:-[^}]*}#${WORKER}@${{ steps.worker.outputs.digest }}#g" \
-              -e "s#[$]{SIDECAR_POSTGRES_IMAGE:-[^}]*}#${POSTGRES}#g" sidecar/compose.yml > compose.yml
+              -e "s#[$]{SIDECAR_POSTGRES_IMAGE:-[^}]*}#${POSTGRES}#g"               -e "s#[$]{SIDECAR_VERSION:-[^}]*}#${GITHUB_REF_NAME#v}#g" sidecar/compose.yml > compose.yml
           ! grep -q ':dev' compose.yml
           ! grep -q '[$]{' compose.yml   # any variable makes Docker prompt on oci:// runs
       - name: Publish the compose app

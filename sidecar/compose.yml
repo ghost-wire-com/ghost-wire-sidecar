@@ -100,6 +100,7 @@ services:
     depends_on: [worker, model-broker]
     environment:
       GHOSTWIRE_FOLDER: ~/GhostWire
+      GHOSTWIRE_SIDECAR_VERSION: ${SIDECAR_VERSION:-dev}
     extra_hosts: ["host.docker.internal:host-gateway"]
     volumes:
       - state:/state

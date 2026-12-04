@@ -18,10 +18,15 @@ export async function ensureWorkerAuth({engineUrl, password, fetch}) {
 }
 
 // Adapter for connectSidecar, built only from the private state volume.
+// Set by the release (compose pins GHOSTWIRE_SIDECAR_VERSION); anything else, like a dev build, reports nothing.
+const VERSION = /^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}(-[0-9A-Za-z.]{1,24})?$/;
+
 export function connectorConfig(stateDir) {
   const device = JSON.parse(read(stateDir, 'device.json'));
+  const version = process.env.GHOSTWIRE_SIDECAR_VERSION;
   return {
     testUserId: device.user_id, credential: device.credential,
+    version: VERSION.test(version || '') ? version : undefined,
     engineUrl: 'http://worker:8787', engineUsername: 'GHOSTWIRE', enginePassword: read(stateDir, 'engine-password'),
     database: join(stateDir, 'ownership.db'), hostedWorkspace: true, workspaceMode: 'api',
     modelRouteCustom: true, customAllowPrivate: true,
