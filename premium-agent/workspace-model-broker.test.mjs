@@ -388,3 +388,145 @@ test('routes: per-route stats cover only the last 24 hours', async t => {
   assert.equal(stats.routes.aaaaaaaa.user, 1);
   assert.equal(stats.routes.bbbbbbbb, undefined, 'older than 24 h drops out');
 });
+
+// ---- custom endpoints (through the egress guard) --------------------------------------
+import {createEgressGuard} from './egress-guard.mjs';
+const CUSTOM_KEY = 'sk-custom-' + 'c'.repeat(40);
+async function setupCustom({user, key = CUSTOM_KEY, fallback = true, allowPrivate = true, baseUrl, lookupTo = '127.0.0.1', guardFactory, customIdleMs, gw} = {}) {
+  const userServer = await fake(user || ((req, res) => res.end('{"from":"custom"}')));
+  const gwServer = await fake(gw || ((req, res) => res.end('{"from":"ghostwire"}')));
+  const dir = mkdtempSync(join(tmpdir(), 'broker-custom-')), master = randomBytes(32);
+  const masterKeyFile = join(dir, 'master'), filterFile = join(dir, 'filter.json'), routeDir = join(dir, 'route'), providersFile = join(dir, 'providers.json');
+  writeFileSync(masterKeyFile, master.toString('base64'));
+  writeFileSync(filterFile, JSON.stringify({deny: [], allow_only: {}, min_context_tokens: 0}));
+  writeFileSync(providersFile, JSON.stringify({providers: [], custom: {enabled: true}}));
+  (await import('node:fs')).mkdirSync(routeDir);
+  const url = baseUrl || `http://localhost:${userServer.address().port}/v1`;
+  writeRoutes(routeDir, {version: 2, default_id: 'cccccccc', routes: [
+    {id: 'cccccccc', label: 'C', provider: 'custom', custom: {base_url: url}, model: 'custom-model', key_enc: encryptKey(master, key), key_last4: '', fallback, updated_at: 1},
+  ]});
+  const lookups = [];
+  const lookup = async (host, options) => { lookups.push(host); const list = [{address: lookupTo, family: 4}]; return options?.all ? list : list[0]; };
+  const factory = guardFactory !== undefined ? guardFactory : options => createEgressGuard({...options, lookup, extraAllow: ['127.0.0.1']});
+  const broker = createBroker({
+    env: {WORKSPACE_MODE: 'premium', MODEL_ENDPOINT: gwServer.url + '/', MODEL_UPSTREAM_TOKEN: GW_KEY, WORKSPACE_MODEL_TOKEN: SCOPED, MODEL_ID: 'gw-model', ...(allowPrivate ? {MODEL_CUSTOM_ALLOW_PRIVATE: '1'} : {})},
+    routeDir, masterKeyFile, filterFile, providersFile, guardFactory: factory, ...(customIdleMs ? {customIdleMs} : {}), pollMs: 20, statsMs: 0,
+  });
+  broker.listen(0, '127.0.0.1'); await once(broker, 'listening');
+  const base = `http://127.0.0.1:${broker.address().port}`;
+  const ask = (body = {model: 'ghostwire', messages: [{role: 'user', content: 'hi'}]}) =>
+    fetch(base + '/v1/chat/completions', {method: 'POST', headers: {authorization: 'Bearer ' + SCOPED, 'content-type': 'application/json'}, body: JSON.stringify(body)});
+  const models = async () => (await fetch(base + '/v1/models', {headers: {authorization: 'Bearer ' + SCOPED}})).json();
+  const stats = () => JSON.parse(readFileSync(join(routeDir, STATS_FILE), 'utf8'));
+  const close = () => { broker.close(); for (const server of [userServer, gwServer]) { server.closeAllConnections(); server.close(); } };
+  return {userServer, gwServer, routeDir, providersFile, ask, models, stats, lookups, close};
+}
+
+test('custom route sends to the custom endpoint', async t => {
+  const s = await setupCustom(); t.after(s.close);
+  const response = await s.ask();
+  assert.equal(response.headers.get('x-ghostwire-route'), 'user');
+  assert.deepEqual(await response.json(), {from: 'custom'});
+  const hit = s.userServer.hits[0];
+  assert.equal(hit.method, 'POST');
+  assert.equal(hit.url, '/v1/chat/completions');
+  assert.equal(JSON.parse(hit.body).model, 'custom-model');
+  assert.equal(hit.headers.authorization, 'Bearer ' + CUSTOM_KEY);
+  assert.equal(s.gwServer.hits.length, 0);
+  const listed = (await s.models()).data.find(m => m.id === 'byok:cccccccc');
+  assert.equal(listed.provider, 'custom');
+  assert.equal(listed.broken, undefined);
+  assert.ok(!JSON.stringify(await s.models()).includes('localhost'), 'the URL is not exposed');
+});
+
+test('custom route with empty key sends no authorization header', async t => {
+  const s = await setupCustom({key: ''}); t.after(s.close);
+  const response = await s.ask();
+  assert.equal(response.headers.get('x-ghostwire-route'), 'user');
+  await response.text();
+  assert.equal(s.userServer.hits.length, 1);
+  assert.equal(s.userServer.hits[0].headers.authorization, undefined);
+});
+
+test('custom route never receives the Ghost Wire upstream key', async t => {
+  const s = await setupCustom({user: (req, res) => { res.writeHead(503); res.end('{}'); }}); t.after(s.close);
+  const response = await s.ask();
+  assert.equal(response.headers.get('x-ghostwire-route'), 'ghostwire');
+  await response.text();
+  assert.equal(s.userServer.hits.length, 1);
+  for (const hit of s.userServer.hits) assert.ok(!JSON.stringify(hit.headers).includes(GW_KEY));
+  assert.equal(s.gwServer.hits[0].headers.authorization, 'Bearer ' + GW_KEY);
+});
+
+test('guard refusal is a config error and falls back', async t => {
+  const s = await setupCustom({allowPrivate: false, baseUrl: 'https://api.example.com/v1', lookupTo: '10.0.0.1'}); t.after(s.close);
+  const response = await s.ask();
+  assert.equal(response.headers.get('x-ghostwire-route'), 'ghostwire');
+  assert.deepEqual(await response.json(), {from: 'ghostwire'});
+  assert.equal(s.stats().last_error_class, 'config');
+  assert.equal(s.userServer.hits.length, 0);
+});
+
+test('guard refusal without fallback returns 503 config and does not open the circuit', async t => {
+  const s = await setupCustom({fallback: false, allowPrivate: false, baseUrl: 'https://api.example.com/v1', lookupTo: '10.0.0.1'}); t.after(s.close);
+  for (let i = 0; i < 4; i++) {
+    const response = await s.ask();
+    assert.equal(response.status, 503);
+    assert.deepEqual(await response.json(), {error: 'config'});
+  }
+  assert.equal(s.lookups.filter(host => host === 'api.example.com').length, 4, 'every request still asks the guard');
+  assert.equal(s.gwServer.hits.length, 0);
+});
+
+test('custom routes skip provider adapters', async t => {
+  const s = await setupCustom(); t.after(s.close);
+  await (await s.ask({model: 'ghostwire', frequency_penalty: 0.5, tool_choice: 'required', temperature: 0.1, messages: [{role: 'user', content: 'hi'}]})).text();
+  const sent = JSON.parse(s.userServer.hits[0].body);
+  assert.equal(sent.frequency_penalty, 0.5);
+  assert.equal(sent.tool_choice, 'required');
+  assert.equal(sent.temperature, 0.1);
+});
+
+test('switch off breaks custom routes', async t => {
+  const s = await setupCustom(); t.after(s.close);
+  await (await s.ask()).text();
+  assert.equal(s.userServer.hits.length, 1);
+  writeFileSync(s.providersFile, JSON.stringify({providers: []}));
+  const {utimesSync} = await import('node:fs');
+  utimesSync(s.providersFile, new Date(), new Date(Date.now() + 5000));
+  await delay(100);
+  const response = await s.ask();
+  assert.equal(response.headers.get('x-ghostwire-route'), 'ghostwire');
+  await response.text();
+  assert.equal(s.userServer.hits.length, 1);
+  assert.equal((await s.models()).data.find(m => m.id === 'byok:cccccccc').broken, true);
+});
+
+test('missing guard module breaks custom routes', async t => {
+  const s = await setupCustom({guardFactory: null}); t.after(s.close);
+  const listed = (await s.models()).data.find(m => m.id === 'byok:cccccccc');
+  assert.equal(listed.broken, true);
+  assert.equal(listed.provider, 'custom');
+  assert.equal((await s.ask()).headers.get('x-ghostwire-route'), 'ghostwire');
+  assert.equal(s.userServer.hits.length, 0);
+});
+
+test('a guard that cannot be built (bad deny list) breaks custom routes', async t => {
+  const s = await setupCustom({guardFactory: () => { throw Error('Invalid IP or CIDR in guard list'); }}); t.after(s.close);
+  assert.equal((await s.models()).data.find(m => m.id === 'byok:cccccccc').broken, true);
+});
+
+test('stream stall after first byte is an error, not a fallback', async t => {
+  const s = await setupCustom({customIdleMs: 200, user: (req, res) => { res.writeHead(200, {'content-type': 'text/event-stream'}); res.write('data: {"part":1}\n\n'); }});
+  t.after(s.close);
+  const response = await s.ask({model: 'ghostwire', stream: true, messages: [{role: 'user', content: 'hi'}]});
+  assert.equal(response.headers.get('x-ghostwire-route'), 'user');
+  let text = '';
+  try { text = await response.text(); } catch {}
+  assert.ok(!text.includes('ghostwire'));
+  await delay(50);
+  const counts = s.stats().routes.cccccccc;
+  assert.equal(counts.error, 1);
+  assert.equal(counts.fallback, 0);
+  assert.equal(s.gwServer.hits.length, 0);
+});

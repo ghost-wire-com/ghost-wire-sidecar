@@ -192,7 +192,7 @@ export function createPremiumAgent(config) {
   return server;
 }
 
-export function createWorkspaceGateway(config) {
+export function createWorkspaceGateway(config, {createAgent = createPremiumAgent} = {}) {
   if (!Array.isArray(config.workspaces) || !config.workspaces.length || typeof config.secret !== 'string' || config.secret.length < 32) throw Error('Workspace assignments and a gateway secret are required');
   const handlers = new Map(), records = new Map(), active = new Map(), urls = new Set(), databases = new Set();
   const install = (workspace,replace=false) => {
@@ -202,7 +202,8 @@ export function createWorkspaceGateway(config) {
     if (urls.has(url) && old?.engineUrl!==workspace.engineUrl || databases.has(workspace.database) && old?.database!==workspace.database) throw Error('Every account requires a distinct engine and ownership database');
     if(old){handlers.get(workspace.testUserId).emit('close');urls.delete(new URL(old.engineUrl).href);databases.delete(old.database);}
     records.set(workspace.testUserId,workspace);
-    const handler = createPremiumAgent({...workspace,secret:config.secret});
+    // Gateway-wide egress settings for custom model endpoints reach every workspace's model-route handler.
+    const handler = createAgent({...workspace,customDenyHosts:config.customDenyHosts ?? '',customProxy:config.customProxy ?? null,secret:config.secret});
     urls.add(url);databases.add(workspace.database);
     handlers.set(workspace.testUserId,handler);
   };

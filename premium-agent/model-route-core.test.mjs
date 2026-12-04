@@ -83,6 +83,13 @@ test('key encryption round-trips, detects tampering and hides plaintext', () => 
   assert.throws(() => decryptKey(randomBytes(32), blob));
 });
 
+test('an encrypted empty key (custom endpoint without a key) decrypts to an empty string', () => {
+  const master = randomBytes(32), blob = encryptKey(master, '');
+  assert.equal(decryptKey(master, blob), '');
+  assert.throws(() => decryptKey(randomBytes(32), blob));
+  assert.throws(() => decryptKey(master, blob.split(':').slice(0, 3).join(':')));
+});
+
 test('readMasterKey requires 32 bytes', () => {
   const dir = temp();
   writeFileSync(join(dir, 'k'), randomBytes(32).toString('base64'));
@@ -192,4 +199,105 @@ test('newRouteId is 8 base32 characters and publicRoutes never exposes keys', ()
   const view = routesCore.publicRoutes(store);
   assert.deepEqual(view, {default_id: 'aaaaaaaa', routes: [{id: 'aaaaaaaa', label: 'G', provider: 'gemini', model: 'm', key_last4: 'wxyz', fallback: true}]});
   assert.ok(!JSON.stringify(view).includes('SECRET'));
+});
+
+// ---- custom endpoint rules ----
+const hosted = {allowPrivate: false}, ownPc = {allowPrivate: true};
+
+test('validateCustomUrl accepts public https with path', () => {
+  assert.deepEqual(routesCore.validateCustomUrl('https://llm.example.com/v1', hosted), {ok: true, url: 'https://llm.example.com/v1', target: 'https://llm.example.com/v1'});
+});
+
+test('validateCustomUrl normalizes input', () => {
+  assert.equal(routesCore.validateCustomUrl('  HTTPS://LLM.Example.com/v1/ ', hosted).url, 'https://llm.example.com/v1');
+  assert.equal(routesCore.validateCustomUrl('https://llm.example.com/', hosted).url, 'https://llm.example.com');
+  assert.equal(routesCore.validateCustomUrl('https://llm.example.com:443/v1', hosted).url, 'https://llm.example.com/v1');
+  assert.equal(routesCore.validateCustomUrl('https://8.8.8.8/v1', hosted).ok, true);
+  assert.equal(routesCore.validateCustomUrl('https://[2606:4700::1111]/v1', hosted).ok, true);
+  assert.equal(routesCore.validateCustomUrl('https://Bücher.example/v1', hosted).url, 'https://xn--bcher-kva.example/v1');
+});
+
+test('validateCustomUrl hosted refusals', () => {
+  const bad = ['http://llm.example.com/v1', 'https://llm.example.com:8443/v1', 'https://localhost/v1', 'https://box/v1', 'https://10.0.0.5/v1', 'https://[::1]/v1',
+    'https://postgres/v1', 'https://127.0.0.1/v1', 'https://169.254.169.254/v1', 'https://192.168.1.1/v1', 'https://172.16.0.1/v1', 'https://[fe80::1]/v1', 'https://[fd00::1]/v1', 'https://[::ffff:127.0.0.1]/v1', 'https://[::ffff:10.0.0.1]/v1', 'https://localhost./v1', 'https://[::7f00:1]/', 'https://[::ffff:0:7f00:1]/', 'https://[2002:7f00:1::]/', 'https://[2001::1]/', 'https://[100::1]/', 'https://[::1]/', 'https://2130706433/v1'];
+  for (const suffix of ['local', 'internal', 'lan', 'home.arpa', 'localhost']) bad.push(`https://a.${suffix}/v1`);
+  for (const value of bad) assert.deepEqual(routesCore.validateCustomUrl(value, hosted), {ok: false, code: 'not_public'}, value);
+});
+
+test('validateCustomUrl syntax refusals', () => {
+  const bad = ['https://u:p@ghost-wire.com/v1', 'https://x.com/v1?a=1', 'https://x.com/v1#f', 'ftp://x.com', 'https://abc.onion/v1', 'http://abc.onion', 'https://x.com/' + 'a'.repeat(500), 'not a url', '', null, 5, {}];
+  for (const allowPrivate of [false, true]) for (const value of bad) assert.deepEqual(routesCore.validateCustomUrl(value, {allowPrivate}), {ok: false, code: 'invalid_url'}, String(value));
+});
+
+test('validateCustomUrl own PC', () => {
+  assert.deepEqual(routesCore.validateCustomUrl('http://localhost:11434/v1', ownPc), {ok: true, url: 'http://localhost:11434/v1', target: 'http://host.docker.internal:11434/v1'});
+  assert.equal(routesCore.validateCustomUrl('http://127.0.0.1:11434/v1', ownPc).target, 'http://host.docker.internal:11434/v1');
+  assert.equal(routesCore.validateCustomUrl('http://[::1]:11434/v1', ownPc).target, 'http://host.docker.internal:11434/v1');
+  assert.deepEqual(routesCore.validateCustomUrl('http://192.168.1.20:8000/v1', ownPc), {ok: true, url: 'http://192.168.1.20:8000/v1', target: 'http://192.168.1.20:8000/v1'});
+  assert.deepEqual(routesCore.validateCustomUrl('http://postgres:5432', ownPc), {ok: false, code: 'not_public'});
+  for (const name of routesCore.SERVICE_NAMES) assert.equal(routesCore.validateCustomUrl(`https://${name}/v1`, ownPc).code, 'not_public', name);
+});
+
+test('validateCustomKey', () => {
+  assert.deepEqual(routesCore.validateCustomKey(''), {ok: true});
+  assert.equal(routesCore.validateCustomKey('sk-ant-oat01-' + 'a'.repeat(30)).code, 'subscription_token');
+  assert.equal(routesCore.validateCustomKey('short').code, 'invalid_key_format');
+  assert.equal(routesCore.validateCustomKey('a'.repeat(30)).ok, true);
+});
+
+test('loadCustomSwitch', () => {
+  const dir = temp();
+  writeFileSync(join(dir, 'a.json'), JSON.stringify({providers: []}));
+  writeFileSync(join(dir, 'b.json'), JSON.stringify({providers: [], custom: {enabled: true}}));
+  writeFileSync(join(dir, 'c.json'), JSON.stringify({custom: {enabled: false}}));
+  assert.equal(routesCore.loadCustomSwitch(join(dir, 'a.json')), false);
+  assert.equal(routesCore.loadCustomSwitch(join(dir, 'b.json')), true);
+  assert.equal(routesCore.loadCustomSwitch(join(dir, 'c.json')), false);
+});
+
+test('loadRegistry refuses id custom', () => {
+  const dir = temp();
+  writeFileSync(join(dir, 'r.json'), JSON.stringify({providers: [{id: 'custom', name: 'X', base_url: 'https://api.example.com/v1', models_auth: 'bearer'}]}));
+  assert.throws(() => loadRegistry(join(dir, 'r.json')));
+});
+
+test('writeRoutes custom', () => {
+  const route = (provider, extra = {}) => ({id: routesCore.newRouteId(), label: 'x', provider, model: 'm', key_enc: 'v1:1:1:1', key_last4: '1111', fallback: true, updated_at: 1, ...extra});
+  const custom = () => route('custom', {custom: {base_url: 'https://llm.example.com/v1'}});
+  assert.throws(() => routesCore.writeRoutes(temp(), {version: 2, default_id: 'ghostwire', routes: [route('custom')]}));
+  assert.throws(() => routesCore.writeRoutes(temp(), {version: 2, default_id: 'ghostwire', routes: [{...custom(), key_enc: undefined}]}));
+  assert.throws(() => routesCore.writeRoutes(temp(), {version: 2, default_id: 'ghostwire', routes: [route('custom', {custom: {}})]}));
+  assert.throws(() => routesCore.writeRoutes(temp(), {version: 2, default_id: 'ghostwire', routes: Array.from({length: 5}, custom)}));
+  const routes = [...Array.from({length: 4}, custom), ...Array.from({length: 8}, () => route('openai'))];
+  routesCore.writeRoutes(temp(), {version: 2, default_id: 'ghostwire', routes});
+});
+
+test('publicRoutes custom_host', () => {
+  const base = {label: 'x', model: 'm', key_last4: '', fallback: true};
+  const view = routesCore.publicRoutes({default_id: 'ghostwire', routes: [
+    {...base, id: 'aaaaaaaa', provider: 'custom', custom: {base_url: 'https://llm.example.com/v1'}},
+    {...base, id: 'bbbbbbbb', provider: 'custom', custom: {base_url: 'http://localhost:11434/v1'}},
+    {...base, id: 'cccccccc', provider: 'openai'}]});
+  assert.equal(view.routes[0].custom_host, 'llm.example.com');
+  assert.equal(view.routes[1].custom_host, 'localhost:11434');
+  assert.ok(!('custom_host' in view.routes[2]));
+  assert.ok(!JSON.stringify(view).includes('/v1'));
+  assert.ok(!view.routes.some(route => 'custom' in route));
+  assert.equal(routesCore.customHost('https://llm.example.com:443/v1'), 'llm.example.com');
+});
+
+test('validateCustomUrl length boundary and empty labels', () => {
+  const at = 'https://x.com/' + 'a'.repeat(512 - 14);
+  assert.equal(at.length, 512);
+  assert.equal(routesCore.validateCustomUrl(at, hosted).ok, true);
+  assert.equal(routesCore.validateCustomUrl(at + 'a', hosted).code, 'invalid_url');
+  for (const allowPrivate of [false, true]) for (const value of ['https://localhost../v1', 'https://a.local../v1', 'https://a..com/v1']) assert.equal(routesCore.validateCustomUrl(value, {allowPrivate}).ok, false, value);
+});
+
+test('validateCustomUrl native (desktop Sidecar gateway) keeps the typed loopback host', () => {
+  const native = {allowPrivate: true, native: true};
+  assert.deepEqual(routesCore.validateCustomUrl('http://localhost:11434/v1', native), {ok: true, url: 'http://localhost:11434/v1', target: 'http://localhost:11434/v1'});
+  assert.equal(routesCore.validateCustomUrl('http://127.0.0.1:11434/v1', native).target, 'http://127.0.0.1:11434/v1');
+  assert.equal(routesCore.validateCustomUrl('http://[::1]:11434/v1', native).target, 'http://[::1]:11434/v1');
+  assert.equal(routesCore.validateCustomUrl('http://postgres:5432', native).code, 'not_public');
 });

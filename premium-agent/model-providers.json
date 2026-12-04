@@ -1,4 +1,5 @@
 {
+  "custom": {"enabled": true},
   "providers": [
     {"id": "openai", "name": "OpenAI", "base_url": "https://api.openai.com/v1", "models_auth": "bearer", "key_pattern": "^sk-(?!ant-)[A-Za-z0-9_-]{20,}$", "enabled": true},
     {"id": "anthropic", "name": "Anthropic", "base_url": "https://api.anthropic.com/v1", "models_auth": "anthropic", "key_pattern": "^sk-ant-(?!oat)[A-Za-z0-9_-]{20,}$", "enabled": true},

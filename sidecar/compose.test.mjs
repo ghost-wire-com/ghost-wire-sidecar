@@ -62,3 +62,16 @@ test('images come from release variables so CI can pin digests', () => {
   const variables = new Set([...raw.matchAll(/\$\{([A-Z_]+)/g)].map(m => m[1]));
   assert.deepEqual([...variables].sort(), ['SIDECAR_AGENT_IMAGE', 'SIDECAR_POSTGRES_IMAGE', 'SIDECAR_WORKER_IMAGE']);
 });
+
+test('custom endpoints: broker and connector reach the host; worker does not', () => {
+  assert.equal(services['model-broker'].environment.MODEL_CUSTOM_ALLOW_PRIVATE, '1');
+  for (const name of ['model-broker', 'connector']) assert.ok((services[name].extra_hosts && JSON.stringify(services[name].extra_hosts)).includes('host.docker.internal'), name);
+  for (const name of ['model-broker', 'connector']) assert.ok(JSON.stringify(services[name].extra_hosts).includes('host-gateway') || JSON.stringify(services[name].extra_hosts).includes('host.docker.internal'));
+  for (const name of ['worker', 'postgres', 'setup']) assert.ok(!services[name].extra_hosts, name + ' must not get extra_hosts');
+  assert.equal(services.worker.environment.MODEL_CUSTOM_ALLOW_PRIVATE, undefined);
+});
+
+test('agent image copies the egress guard next to the broker', () => {
+  const dockerfile = readFileSync(fileURLToPath(new URL('./agent/Dockerfile', import.meta.url)), 'utf8');
+  assert.match(dockerfile, /premium-agent\/egress-guard\.mjs/);
+});

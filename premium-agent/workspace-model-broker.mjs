@@ -14,6 +14,10 @@ try { core = await import('./model-route-core.mjs'); } catch {}
 let adapters = null;
 try { adapters = await import('./provider-adapters.mjs'); } catch {}
 const ECHO_PROVIDERS = new Set(['gemini', 'deepseek', 'openrouter']);
+// Optional too: without it custom routes stay broken; registry routes are unaffected.
+let guardModule = null;
+try { guardModule = await import('./egress-guard.mjs'); } catch {}
+const CUSTOM_PROVIDER = {id: 'custom', name: 'Custom', custom: true};
 
 const FALLBACK_STATUS = new Set([401, 403, 408, 429]);
 const HOUR = 3600_000;
@@ -29,7 +33,8 @@ function send(url, headers, body, firstByteMs) {
   });
 }
 
-export function createBroker({env, routeDir, masterKeyFile, providersFile, filterFile, registry, now = Date.now, pollMs = 2000, statsMs = 10_000, firstByteMs = 30_000, nonStreamMs = 300_000}) {
+export function createBroker({env, routeDir, masterKeyFile, providersFile, filterFile, registry, now = Date.now, pollMs = 2000, statsMs = 10_000, firstByteMs = 30_000, nonStreamMs = 300_000,
+  guardFactory = guardModule?.createEgressGuard ?? null, customIdleMs = 120_000}) {
   const base = new URL(env.MODEL_ENDPOINT);
   const token = env.WORKSPACE_MODEL_TOKEN, key = env.MODEL_UPSTREAM_TOKEN, model = env.MODEL_ID, mode = env.WORKSPACE_MODE;
   if (!token || token.length < 32 || !key || key.length < 20 || token === key || !model) throw Error('Separate model credentials are required');
@@ -40,6 +45,11 @@ export function createBroker({env, routeDir, masterKeyFile, providersFile, filte
   });
   if (['api', 'sidecar'].includes(mode) && (!configuredOrigins.includes(base.origin) || base.pathname !== '/')) throw Error('API workspaces must use the Ghost Wire metered API');
   if (!['http:', 'https:'].includes(base.protocol) || base.username || base.password || base.search || base.hash) throw Error('Invalid model origin');
+
+  // Custom endpoints only ever go through the egress guard. Built once; a bad deny list fails closed (custom routes broken).
+  const allowPrivate = env.MODEL_CUSTOM_ALLOW_PRIVATE === '1';
+  let guard = null;
+  try { guard = guardFactory ? guardFactory({allowPrivate, denyHosts: env.MODEL_CUSTOM_DENY_HOSTS || '', proxy: env.MODEL_CUSTOM_PROXY || null}) : null; } catch { guard = null; }
 
   // User route state, refreshed by polling file modification times.
   const enabled = Boolean(core && routeDir && masterKeyFile && (registry || providersFile) && filterFile);
@@ -58,19 +68,29 @@ export function createBroker({env, routeDir, masterKeyFile, providersFile, filte
       filter = core.loadFilter(filterFile);
       const store = core.readRoutes(routeDir);
       const master = store.routes.length ? core.readMasterKey(masterKeyFile) : null;
+      // The switch lives in the providers file; missing or unreadable means off.
+      let customOn = false;
+      try { customOn = Boolean(providersFile && core.loadCustomSwitch?.(providersFile)); } catch {}
       const next = new Map();
       let broken = null;
       for (const stored of store.routes) {
         const source = stored.fallback ? 'user-then-ghostwire' : 'user';
+        const custom = stored.provider === core.CUSTOM_ID;
         try {
-          const provider = providers.get(stored.provider);
-          if (!provider?.enabled || !core.validateModelId(stored.model)) throw Error('route');
+          let provider, target = null;
+          if (custom) {
+            const checked = customOn && guard ? core.validateCustomUrl(stored.custom?.base_url, {allowPrivate}) : null;
+            if (!checked?.ok) throw Error('route');
+            provider = CUSTOM_PROVIDER; target = checked.target;
+          } else provider = providers.get(stored.provider);
+          if ((!custom && !provider?.enabled) || !core.validateModelId(stored.model)) throw Error('route');
           const userKey = core.decryptKey(master, stored.key_enc);
           const previous = routes.get(stored.id);
-          const health = previous?.key_enc === stored.key_enc && previous.health ? previous.health : {failures: 0, openUntil: 0, authLocked: false};
-          next.set(stored.id, {id: stored.id, label: stored.label, source, provider, model: stored.model, key: userKey, key_enc: stored.key_enc, health});
+          // Health resets when the key or the endpoint changes.
+          const health = previous?.key_enc === stored.key_enc && previous.target === target && previous.health ? previous.health : {failures: 0, openUntil: 0, authLocked: false};
+          next.set(stored.id, {id: stored.id, label: stored.label, source, provider, target, model: stored.model, key: userKey, key_enc: stored.key_enc, health});
         } catch {
-          next.set(stored.id, {id: stored.id, label: stored.label, source, broken: true, provider: providers.get(stored.provider) || {id: stored.provider}, model: stored.model});
+          next.set(stored.id, {id: stored.id, label: stored.label, source, broken: true, provider: custom ? CUSTOM_PROVIDER : providers.get(stored.provider) || {id: stored.provider}, model: stored.model});
           if (stored.id === store.default_id) broken = source;
         }
       }
@@ -158,6 +178,7 @@ export function createBroker({env, routeDir, masterKeyFile, providersFile, filte
     if (!core.modelAllowed(filter, current.provider.id, current.model)) return failed('model_not_allowed');
     const health = current.health;
     if (health.authLocked || (health.failures >= 3 && now() < health.openUntil)) return failed(health.authLocked ? 'auth' : 'provider_down');
+    if (current.provider.custom) return customUser(res, payload, current, failed);
     const providerId = current.provider.id;
     const echo = replies !== null && ECHO_PROVIDERS.has(providerId);
     const sendPayload = adapters ? adapters.adaptRequest(providerId, echo ? replies.restore(providerId, payload) : payload) : payload;
@@ -175,6 +196,35 @@ export function createBroker({env, routeDir, masterKeyFile, providersFile, filte
     note(status < 400 ? 'user' : 'error', null, 'user', current.id);
     res.on('close', () => upstream.destroy());
     if (echo && status < 400) captureReply(upstream);
+    reply(res, upstream, 'user');
+  }
+  // Custom endpoint: OpenAI Chat Completions as-is (no adapters, no echo store), only through the guard,
+  // only with the user's own key (none when it is empty). Never the Ghost Wire upstream key.
+  async function customUser(res, payload, current, failed) {
+    const health = current.health;
+    const body = Buffer.from(JSON.stringify({...payload, model: current.model}));
+    const headers = {'content-type': 'application/json', 'content-length': String(body.length), ...(current.key ? {authorization: 'Bearer ' + current.key} : {})};
+    let upstream;
+    try { upstream = await guard.request(current.target + '/chat/completions', {method: 'POST', headers, body, firstByteMs: payload.stream === true ? firstByteMs : nonStreamMs, idleMs: customIdleMs}); }
+    catch (error) {
+      // An address or policy refusal is a configuration problem, not a flaky provider: no circuit count.
+      if (error?.name === 'GuardError') return failed('config');
+      health.failures++; if (health.failures >= 3) health.openUntil = now() + 60_000; return failed('provider_down');
+    }
+    // The guard destroys the stream with an error on a stall or an oversized body; never let that go unhandled (e.g. while draining before a fallback).
+    upstream.on('error', () => {});
+    const status = upstream.statusCode;
+    if (FALLBACK_STATUS.has(status) || status >= 500) {
+      if (status === 401) health.authLocked = true;
+      else { health.failures++; if (health.failures >= 3) health.openUntil = now() + 60_000; }
+      return failed(classify(status), upstream);
+    }
+    health.failures = 0;
+    note(status < 400 ? 'user' : 'error', null, 'user', current.id);
+    // After the first byte there is no fallback: a stall or cut-off is counted as an error for this route.
+    let closedByClient = false;
+    res.on('close', () => { if (!upstream.readableEnded && !upstream.errored) closedByClient = true; upstream.destroy(); });
+    if (status < 400) upstream.once('error', () => { if (!closedByClient) note('error', 'provider_down', 'user', current.id); });
     reply(res, upstream, 'user');
   }
 

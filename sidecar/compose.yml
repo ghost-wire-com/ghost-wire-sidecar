@@ -85,6 +85,8 @@ services:
       MODEL_ENDPOINT: https://app.ghost-wire.com/
       GHOST_WIRE_API_ORIGINS: https://app.ghost-wire.com
       MODEL_ID: ghostwire
+      MODEL_CUSTOM_ALLOW_PRIVATE: "1"
+    extra_hosts: ["host.docker.internal:host-gateway"]
     volumes:
       - state:/state:ro
       - route:/route
@@ -98,6 +100,7 @@ services:
     depends_on: [worker, model-broker]
     environment:
       GHOSTWIRE_FOLDER: ~/GhostWire
+    extra_hosts: ["host.docker.internal:host-gateway"]
     volumes:
       - state:/state
       - route:/route

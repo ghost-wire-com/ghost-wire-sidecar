@@ -139,6 +139,9 @@ test('connectorConfig builds the adapter from state', async () => {
   assert.equal(config.database, join(stateDir, 'ownership.db'));
   assert.equal(config.hostedWorkspace, true);
   assert.equal(config.workspaceMode, 'api');
+  assert.equal(config.modelRouteCustom, true);
+  assert.equal(config.customAllowPrivate, true);
+  assert.equal(config.customNative, undefined, 'the compose connector runs in a container, not natively');
   assert.equal(config.modelRouteDir, '/route');
   assert.equal(config.miningOrigin, 'http://127.0.0.1:1/'); // own-PC has no mining node
   assert.equal(config.miningSecret, undefined);

@@ -24,6 +24,7 @@ export function connectorConfig(stateDir) {
     testUserId: device.user_id, credential: device.credential,
     engineUrl: 'http://worker:8787', engineUsername: 'GHOSTWIRE', enginePassword: read(stateDir, 'engine-password'),
     database: join(stateDir, 'ownership.db'), hostedWorkspace: true, workspaceMode: 'api',
+    modelRouteCustom: true, customAllowPrivate: true,
     secret: read(stateDir, 'gateway-secret'),
     modelRouteDir: '/route', modelRouteKeyFile: join(stateDir, 'model-route.key'),
     // Own-PC installs have no mining node; without miningSecret the proxy never calls this placeholder.
